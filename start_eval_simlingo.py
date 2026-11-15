@@ -6,10 +6,12 @@
 
 conda activate simlingo
 
+export PYTHONPATH=$PYTHONPATH:/home/kemove/ll/simlingo_liulei
+
 
 # 最新命令
 python start_eval_simlingo.py \
-  --route bench2drive_05 \
+  --route bench2drive_08 \
   --workers 1 \
   --gpu-ids 0 \
   --graphics-ids 0 \
@@ -19,7 +21,7 @@ python start_eval_simlingo.py \
   --diagnostics \
   --diagnostic-every 1 \
   --diagnostic-grid-every 5 \
-  --checkpoint "/home/kemove/ll/A论文/VLA相关资料/完整网络训练结果/outputs/2026_11_08_19_30_25_simlingo_lg_stage2_seed1/checkpoints/every_validation/011.ckpt/pytorch_model.pt/pytorch_model.bin" \
+  --checkpoint "/home/kemove/ll/A论文/VLA相关资料/完整网络训练结果/outputs/2026_11_14_09_48_00_simlingo_lg_stage2_seed1/007.ckpt/pytorch_model.pt/pytorch_model.bin" \
   --model-dir "/home/kemove/ll/InternVL2-1B" \
   --carla-root "/home/kemove/ll/simlingo/carla0915" \
   --results-root "/home/kemove/ll/simlingo_liulei/eval_results/Bench2Drive_diagnostics"

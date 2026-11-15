@@ -26,7 +26,7 @@ model:
   action_interaction_alignment_loss_weight: 0.05
 
   # 修改20261103：初始 Ego 轨迹低权重，修正后的最终 Ego 轨迹为主监督；
-  # 全部正样本+按3:1选取可靠负样本，不再使用针对原始低正样本比例的18倍权重。
+  # 保留全部有效关键Actor正样本；每轮重新抽取可靠负样本，目标正:负=1:2。
   initial_ego_waypoints_loss_weight: 0.10
   final_ego_waypoints_loss_weight: 1.0
   critical_actor_existence_loss_weight: 0.05
@@ -75,16 +75,16 @@ model:
 data_module:
 
   # 修改20261103：保留原 datamodule 行为，并适配当前三通道标签与时序张量。
-  _target_: simlingo_training.dataloader.stage2_data.DataModuleStage2
+  _target_: simlingo_training.dataloader.stage2_epoch_sampling.DataModuleStage2Epoch
 
   batch_size: 6
   num_workers: 8
 
-  # 训练样本数量比为正样本:可靠负样本=3:1
-  # 全部有效status=1样本每轮各训练一次；从status=0中无放回固定选取约1/3正样本数。
+  # 训练样本数量比为正样本:可靠负样本=1:2
+  # 全部有效status=1样本每轮各训练一次；每轮从status=0中无放回随机抽取约2倍正样本数。
   # status=-1和反事实测试全部无效的不可靠负样本排除，验证集保持原始分布。
   stage2_actor_balanced_sampling: true
-  stage2_actor_positive_ratio: 0.75  # 表示最终训练样本集合中正样本所占比例为 75%
+  stage2_actor_positive_ratio: 0.3333333333333333  # 约33.33%关键Actor正样本、66.67%可靠负样本
   stage2_actor_negative_seed: 9876
   stage2_actor_sampling_cache_dir: outputs/stage2_actor_sampling_cache
 
@@ -98,7 +98,7 @@ data_module:
 
     use_commentary: true
     use_qa: true                      # 是否使用VQA
-    qa_augmentation: true             # 是否进行VQA增强(随机替换问题、答案)
+    qa_augmentation: true           # 是否进行VQA增强(随机替换问题、答案)
 
     img_shift_augmentation: false     # 是否进行图像的几何增强
     img_shift_augmentation_prob: 0.5  # 图像几何增强的概率 几何增强关闭后，该概率不参与实际判断
@@ -114,12 +114,12 @@ data_module:
     use_official_route_split: true    # 是否使用官方的训练集和验证集划分,如果为false,则会随机划分99%训练集和1%验证集 
 
   # 1.正常情况下lg参与训练的设置
-  # dreamer_dataset:
-  #   lg_use_language: true
-  #   lg_use_waypoints: true
-  #   lg_language_mode: four_questions
+  dreamer_dataset:
+    lg_use_language: true
+    lg_use_waypoints: true
+    lg_language_mode: four_questions
   # 2. lg不参与训练的设置,此时只有driving数据参与训练
-  dreamer_dataset: null
+  # dreamer_dataset: null
 
 max_epochs: 15          # 最大 epoch
 val_every_n_epochs: 1   # 每1轮训练验证一次
