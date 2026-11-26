@@ -11,6 +11,9 @@ from transformers import AutoProcessor, AutoTokenizer
 
 from simlingo_training.config import TrainConfig
 from simlingo_training.utils.logging_project import setup_logging
+from simlingo_training.utils.tensorboard_logging import (
+    make_tensorboard_logger, OfflinePredictionTensorBoardCallback,
+)
 # from simlingo_training.callbacks.visualise import VisualiseCallback
 
 @hydra.main(config_path=f"config", config_name="config", version_base="1.1")
@@ -98,7 +101,6 @@ def main(cfg: TrainConfig):
         
     # print config
     print(OmegaConf.to_yaml(cfg))
-    os.environ["WANDB_DISABLE_CODE"] = "True"
 
     
     # setup logging
@@ -114,7 +116,8 @@ def main(cfg: TrainConfig):
         resume_path = None
     
     # setup lightning logger
-    loggers = []
+    loggers = [make_tensorboard_logger(save_dir="tensorboard", name="offline_eval")]
+    print(f"[TensorBoard] Offline evaluation logs: {loggers[0].log_dir}", flush=True)
 
     strategy = cfg.strategy
     if strategy == "deepspeed_stage_2":
@@ -133,6 +136,7 @@ def main(cfg: TrainConfig):
             gradient_clip_val=0.3,
             log_every_n_steps=20,
             logger=loggers,
+            callbacks=[OfflinePredictionTensorBoardCallback()],
             precision=cfg.precision,
             strategy=strategy,
             sync_batchnorm=True,

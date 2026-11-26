@@ -3,21 +3,18 @@ import hydra
 
 from omegaconf import OmegaConf
 import torch
-import wandb
 
 from deepspeed.utils.zero_to_fp32 import get_fp32_state_dict_from_zero_checkpoint
 import pytorch_lightning as pl
 from pytorch_lightning import Trainer
 from pytorch_lightning.callbacks import LearningRateMonitor, ModelCheckpoint, ModelSummary, ThroughputMonitor
-from pytorch_lightning.loggers import CSVLogger, WandbLogger, TensorBoardLogger
 from transformers import AutoProcessor
 
-from simlingo_training.utils.logging_project import setup_logging, sync_wandb
+from simlingo_training.utils.logging_project import setup_logging
 from simlingo_training.config import TrainConfig
-from simlingo_training.callbacks.visualise import VisualiseCallback
-from simlingo_training.callbacks.local_validation import (
-    LocalValidationMetricsCallback,
-    install_validation_output_capture,
+from simlingo_training.utils.tensorboard_logging import (
+    make_tensorboard_logger, TensorBoardValidationMetricsCallback,
+    install_weighted_validation_capture, TensorBoardVisualiseCallback,
 )
 
 
@@ -26,9 +23,8 @@ def main(cfg: TrainConfig):
     torch.set_float32_matmul_precision("high")
     pl.seed_everything(cfg.seed, workers=True)
 
-    if cfg.debug:
-        os.environ["WANDB_MODE"] = "offline"
-
+    # Legacy Hydra run-name field retained for compatibility with old configs.
+    # No W&B logger, SDK, service or sync is used.
     cfg.wandb_name = f"{cfg.wandb_name}_{cfg.name}"
 
     processor = AutoProcessor.from_pretrained(
@@ -57,7 +53,7 @@ def main(cfg: TrainConfig):
     # Optional local validation capture. The wrapper reuses the original
     # teacher-forced validation forward pass and does not run the model twice.
     if bool(cfg.validation_logging.enabled):
-        install_validation_output_capture(model)
+        install_weighted_validation_capture(model)
 
     # if cfg.checkpoint is not None:
     #     if os.path.isdir(cfg.checkpoint):
@@ -215,34 +211,19 @@ def main(cfg: TrainConfig):
 
         print("=" * 80 + "\n")
 
-    os.environ["WANDB_DISABLE_CODE"] = "True"
-
     if cfg.overfit > 0:
         overfit = cfg.overfit
 
     setup_logging(cfg)
 
     resume_path = cfg.resume_path
-    resume_wandb = False
-
-    if resume_path is not None and not os.path.exists(resume_path):
-        resume_wandb = True
-    elif resume_path is not None and os.path.exists(resume_path) and cfg.resume:
-        resume_wandb = True
-
     if not (resume_path is not None and os.path.exists(resume_path) and cfg.resume):
         resume_path = None
 
-    loggers = []
-    wandblogger = WandbLogger(
-        project=cfg.wandb_project,
-        id=cfg.wandb_name,
-        name=cfg.wandb_name,
-        config=OmegaConf.to_container(cfg, resolve=True, throw_on_missing=True),
-        resume=resume_wandb,
-    )
-    wandblogger.watch(model)
-    loggers.append(wandblogger)
+    # All Lightning scalars, learning rates and visualisations go to local TB.
+    tensorboard_logger = make_tensorboard_logger(save_dir="tensorboard", name="train")
+    loggers = [tensorboard_logger]
+    print(f"[TensorBoard] Logs: {tensorboard_logger.log_dir}", flush=True)
 
     # strategy = cfg.strategy
     # if strategy == "deepspeed_stage_2":
@@ -296,7 +277,7 @@ def main(cfg: TrainConfig):
     model_summary = ModelSummary(max_depth=3)
     callbacks = [
         model_summary,
-        VisualiseCallback(interval=1000, val_interval=1000),
+        TensorBoardVisualiseCallback(interval=1000, val_interval=1000),
     ]
 
     if bool(cfg.validation_logging.enabled):
@@ -304,7 +285,7 @@ def main(cfg: TrainConfig):
             cfg.validation_logging,
             resolve=True,
         )
-        callbacks.append(LocalValidationMetricsCallback(**validation_logging_cfg))
+        callbacks.append(TensorBoardValidationMetricsCallback(**validation_logging_cfg))
 
 
     if bool(cfg.enable_checkpointing):
@@ -368,7 +349,6 @@ def main(cfg: TrainConfig):
         raise ValueError("cfg.gpus must be at least 1 for the current training entry point")
 
     trainer.fit(model, data_module, ckpt_path=resume_path)
-    wandb.finish()
 
 
 if __name__ == "__main__":

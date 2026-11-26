@@ -8,6 +8,12 @@ conda activate simlingo
 
 export PYTHONPATH=$PYTHONPATH:/home/kemove/ll/simlingo_liulei
 
+# baseline 评估
+export SIMLINGO_PRESERVATION_MODE=baseline
+
+#research 评估
+export SIMLINGO_PRESERVATION_MODE=research
+
 
 # 最新命令
 python start_eval_simlingo.py \
@@ -35,6 +41,7 @@ python start_eval_simlingo.py --list-routes --routes-dir /home/kemove/ll/simling
 
 
 import argparse
+import hashlib
 import json
 import os
 import signal
@@ -163,6 +170,7 @@ def build_environment(cfg, route, viz_root, model_gpu):
         'SAVE_PATH': str(viz_root),
         'CUDA_VISIBLE_DEVICES': str(model_gpu),
         'SIMLINGO_MODEL_DIR': cfg.get('model_dir', ''),
+        'SIMLINGO_PRESERVATION_MODE': cfg.get('preservation_mode', 'baseline'),
         'SIMLINGO_TRAJ_VIZ': '1' if cfg.get('trajectory_viz', False) else '0',
         'SIMLINGO_TRAJ_SAVE': '1' if cfg.get('trajectory_save', False) else '0',
         'SIMLINGO_TRAJ_EVERY': str(cfg.get('trajectory_every', 5)),
@@ -370,6 +378,9 @@ def main():
                         help='Local CARLA 0.9.15 installation directory')
     parser.add_argument('--results-root', default=str(REPO_ROOT / 'eval_results/Bench2Drive'),
                         help='Root for the original Bench2Drive per-route res/out/err output folders')
+    parser.add_argument('--preservation-mode', choices=('baseline', 'research'),
+                        default=os.environ.get('SIMLINGO_PRESERVATION_MODE', 'baseline').strip().lower(),
+                        help='Select protected baseline or learned residual; defaults to the environment variable')
     parser.add_argument('--seed', type=int, default=1,
                         help='Traffic-manager random seed; keep 1 to match AutoDL')
     parser.add_argument('--rpc-port', type=int, default=10000)
@@ -405,12 +416,33 @@ def main():
     parser.add_argument('--window-height', type=int, default=720,
                         help='CARLA window height when --show-carla-window is set (default 720)')
     args = parser.parse_args()
+    if args.preservation_mode not in ('baseline', 'research'):
+        parser.error('SIMLINGO_PRESERVATION_MODE must be baseline or research')
     cfg = configs[0]
     cfg['route_path'] = str(Path(args.routes_dir).expanduser().resolve())
     cfg['checkpoint'] = str(Path(args.checkpoint).expanduser().resolve())
     cfg['carla_root'] = str(Path(args.carla_root).expanduser().resolve())
     cfg['model_dir'] = str(Path(args.model_dir).expanduser().resolve()) if args.model_dir else ''
-    cfg['out_root'] = str(Path(args.results_root).expanduser().resolve())
+    cfg['preservation_mode'] = args.preservation_mode
+    # Prevent the existing "skip complete JSON" logic from silently reusing a
+    # baseline score for research, or a previous checkpoint's score. The path
+    # fingerprint also includes file metadata to distinguish local overwrites.
+    checkpoint_path = Path(cfg['checkpoint'])
+    fingerprint = str(checkpoint_path)
+    if checkpoint_path.is_file():
+        stat = checkpoint_path.stat()
+        fingerprint += f'|{stat.st_size}|{stat.st_mtime_ns}'
+    fingerprint += '|model_dir=' + cfg['model_dir']
+    restored = os.environ.get('SIMLINGO_ORIGINAL_CHECKPOINT', '').strip()
+    if restored:
+        original = Path(restored).expanduser().resolve()
+        fingerprint += '|original=' + str(original)
+        if original.is_file():
+            stat = original.stat()
+            fingerprint += f'|{stat.st_size}|{stat.st_mtime_ns}'
+    checkpoint_id = hashlib.sha256(fingerprint.encode('utf-8')).hexdigest()[:12]
+    cfg['out_root'] = str(Path(args.results_root).expanduser().resolve() /
+                          cfg['preservation_mode'] / checkpoint_id)
     cfg['seeds'] = [args.seed]
     cfg['rpc_port'] = args.rpc_port
     cfg['tm_port'] = args.tm_port
@@ -471,6 +503,7 @@ def main():
         print('Selected routes: {}'.format(len(all_jobs)))
         print('Repository: {}'.format(REPO_ROOT))
         print('Checkpoint: {}'.format(cfg['checkpoint']))
+        print('Mode: {} | Results: {}'.format(cfg['preservation_mode'], cfg['out_root']))
         print('InternVL2-1B: {}'.format(cfg['model_dir'] or '<original Hydra config path>'))
         print('CARLA root: {}'.format(cfg['carla_root']))
         print('Model GPU(s): {} | graphics adapter(s): {}'.format(gpu_ids, graphics_ids))
@@ -483,11 +516,16 @@ def main():
             print('{}  JSON={}  current={}'.format(
                 job['name'], job['result_file'], result_status(job['result_file'])))
         return
+    # Import only for real evaluations (list-routes and dry-run stay lightweight).
+    from team_code.tensorboard_eval import EvaluationTensorBoard
+    tensorboard = EvaluationTensorBoard(cfg['out_root'], all_jobs, cfg['checkpoint'],
+                                       cfg['preservation_mode'], args.seed)
     pending = []
     complete = 0
     for job in all_jobs:
         if not args.force and result_status(job['result_file']) == 'complete':
             complete += 1
+            tensorboard.record_complete(job)
         else:
             pending.append(job)
     print('Routes: {}, already complete: {}, queued: {}'.format(
@@ -511,6 +549,7 @@ def main():
                 status = result_status(job['result_file'])
                 if code == 0 and status == 'complete':
                     complete += 1
+                    tensorboard.record_complete(job, pid=proc.pid)
                     print('[Complete] {} seed={} ({}/{})'.format(
                         job['name'], job['seed'], complete, len(all_jobs)), flush=True)
                 elif job['remaining'] > 0:
@@ -519,6 +558,7 @@ def main():
                     pending.insert(0, job)
                 else:
                     failures.append((job, code, status))
+                    tensorboard.record_failure(job, status)
                     print('[Failed] {} rc={} JSON={}'.format(
                         job['name'], code, status), flush=True)
             for slot in range(args.workers):
@@ -537,6 +577,7 @@ def main():
                         pending.insert(0, job)
                     else:
                         failures.append((job, -1, str(exc)))
+                        tensorboard.record_failure(job, str(exc))
                     time.sleep(5)
             if active:
                 time.sleep(5)
@@ -547,6 +588,8 @@ def main():
             task['out'].close()
             task['err'].close()
         raise SystemExit(130)
+    finally:
+        tensorboard.close()
 
     print('Completed: {} / {}; failed: {}'.format(
         complete, len(all_jobs), len(failures)), flush=True)

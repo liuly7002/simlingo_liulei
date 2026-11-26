@@ -11,6 +11,7 @@ import hashlib
 import numpy as np
 import torch
 from hydra.utils import get_original_cwd
+from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 
 from simlingo_training.dataloader.datamodule import DataModule
@@ -100,15 +101,102 @@ class EpochActorDistributedSampler(DistributedSampler):
 
 
 class DataModuleStage2Epoch(DataModuleStage2):
-    """Reuse Stage-2 labels/collation with per-epoch actor sampling only."""
+    """Reuse Stage-2 labels/collation with per-epoch actor sampling and fixed validation."""
+
+    # 全局验证帧数（不是每张 GPU 的帧数）。固定 seed 与 epoch/rank 无关。
+    VALIDATION_MAX_FRAMES = 10000
+    VALIDATION_SUBSET_SEED = 9876
+
+    def _limit_validation_dataset(self):
+        # 不改变原始验证集划分；仅在已有 val 数据集内按来源比例无放回抽样。
+        # ConcatDataset 的每个子集对应一个验证数据源的 all bucket。
+        full_dataset = self.val_dataset
+        if not isinstance(full_dataset, torch.utils.data.ConcatDataset):
+            raise TypeError("Expected original ConcatDataset for validation")
+        total = len(full_dataset)
+        trainer = getattr(self, "trainer", None)
+        world_size = int(getattr(trainer, "world_size", 1))
+        rank = int(getattr(trainer, "global_rank", 0))
+        if world_size < 1:
+            raise ValueError("Validation world_size must be positive")
+        # DDP 各 rank 等长，不允许 DistributedSampler 为补齐而重复验证样本。
+        # 当前 2 GPU 时 10000 恰好整除；其他卡数时至多减少 world_size-1 帧。
+        target = min(self.VALIDATION_MAX_FRAMES, total)
+        target -= target % world_size
+        if target <= 0:
+            raise ValueError("Validation dataset has fewer frames than distributed ranks")
+
+        lengths = np.asarray([len(ds) for ds in full_dataset.datasets], dtype=np.int64)
+        # Largest remainder：各来源的配额之和严格等于 target，且尽量保持原比例。
+        products = lengths * target
+        quotas = products // total
+        remainder = target - int(quotas.sum())
+        order = np.argsort(-(products % total), kind="stable")
+        quotas[order[:remainder]] += 1
+        rng = np.random.default_rng(self.VALIDATION_SUBSET_SEED)
+        selected = []
+        source_summary = []
+        offset = 0
+        for dataset, length, quota in zip(full_dataset.datasets, lengths, quotas):
+            count = int(quota)
+            local_indices = rng.choice(int(length), size=count, replace=False)
+            selected.extend((local_indices + offset).tolist())
+            source_summary.append({
+                "source": type(dataset).__name__,
+                "original": int(length),
+                "selected": count,
+            })
+            offset += int(length)
+        # 固定打乱，避免各 rank/batch 按数据源聚集；后续 epoch 不再重抽。
+        indices = rng.permutation(np.asarray(selected, dtype=np.int64))
+        if len(indices) != target or len(np.unique(indices)) != target:
+            raise RuntimeError("Validation subset contains incorrect or repeated indices")
+        self.val_dataset = torch.utils.data.Subset(full_dataset, indices.tolist())
+        if rank == 0:
+            fingerprint = hashlib.sha256(indices.astype("<i8").tobytes()).hexdigest()[:12]
+            print(
+                f"[Stage2 Validation] original={total}, selected={target}, "
+                f"seed={self.VALIDATION_SUBSET_SEED}, subset_id={fingerprint}, "
+                f"samples_per_rank={target // world_size}, sources={source_summary}",
+                flush=True,
+            )
+
+    def val_dataloader(self):
+        # 只修改验证 DataLoader；train/predict DataLoader 仍使用原实现。
+        trainer = getattr(self, "trainer", None)
+        world_size = int(getattr(trainer, "world_size", 1))
+        rank = int(getattr(trainer, "global_rank", 0))
+        if len(self.val_dataset) % world_size:
+            raise RuntimeError("Validation subset must divide evenly across ranks")
+        sampler = None
+        if world_size > 1:
+            # Lightning 识别 DistributedSampler，不会再替换此固定顺序的 sampler。
+            sampler = DistributedSampler(
+                self.val_dataset, num_replicas=world_size, rank=rank,
+                shuffle=False, drop_last=False,
+            )
+        return DataLoader(
+            self.val_dataset,
+            batch_size=self.batch_size,
+            shuffle=False,
+            num_workers=self.num_workers,
+            drop_last=False,
+            collate_fn=self.dl_collate_fn,
+            sampler=sampler,
+            pin_memory=True,
+        )
 
     def setup(self, stage=None):
         if self.predict or not bool(getattr(self, "stage2_actor_balanced_sampling", False)):
-            return super().setup(stage)
+            result = super().setup(stage)
+            if not self.predict:
+                self._limit_validation_dataset()
+            return result
 
         # Invoke the original base setup without the one-time negative subset
-        # created by DataModuleStage2.setup. Validation remains unchanged.
+        # created by DataModuleStage2.setup. Then cap the existing validation set.
         DataModule.setup(self, stage)
+        self._limit_validation_dataset()
         if self.train_dataset is None:
             raise ValueError("Actor-focused training needs a nonempty training dataset")
         if not isinstance(self.train_dataset, torch.utils.data.ConcatDataset):
@@ -201,6 +289,6 @@ class DataModuleStage2Epoch(DataModuleStage2):
             f"actual_ratio={actual_positive_ratio:.4%}/"
             f"{1.0 - actual_positive_ratio:.4%}; "
             f"sources={source_summary}; training_block={training_block}; "
-            "validation=original distribution",
+            "validation=fixed proportional subset",
             flush=True,
         )

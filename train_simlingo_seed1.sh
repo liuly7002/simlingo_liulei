@@ -17,7 +17,6 @@ export TOKENIZERS_PARALLELISM=false
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export HYDRA_FULL_ERROR=1
 
-export WANDB_MODE=offline
 
 cd "${WORK_DIR}"
 
@@ -33,12 +32,19 @@ fi
 
 # 第一阶段：冻结原始驾驶模块，仅训练新增交互模块。
 # Hydra 将该模型类型写入 .hydra/config.yaml，评估时自动恢复保护逻辑。
+# P0：原始 Path + 原始 Initial Speed Waypoints + 交互残差。
+# TensorBoard 在当前 Hydra run 目录中写入事件文件；与评估一致使用 BF16。
+# 可用 SIMLINGO_BATCH_SIZE 覆盖默认每卡 20（P0 增加冻结基准生成，首次建议小 batch 验证）。
+python -c "import tensorboard" || { echo "Install tensorboard: pip install tensorboard"; exit 1; }
 # 正式训练
-WANDB__SERVICE_WAIT=300 python simlingo_training/train.py \
+python simlingo_training/train.py \
     experiment=simlingo_lg_seed1 \
-    model._target_=simlingo_training.models.preserved_decision_driving.PreservedDecisionDrivingModel \
-    data_module.batch_size=1 \
+    model._target_=simlingo_training.models.preserved_decision_driving.ResidualPreservedDecisionDrivingModel \
+    data_module.batch_size="${SIMLINGO_BATCH_SIZE:-20}" \
     gpus=2 \
-    name=simlingo_lg_stage1_preserved_seed1 \
+    name=simlingo_lg_stage1_p0_residual_seed1 \
+    precision=bf16-mixed \
+    +model.p0_baseline_use_kv_cache="${SIMLINGO_P0_BASELINE_KV_CACHE:-false}" \
+    enable_wandb=false \
     "checkpoint='${SIMLINGO_PRETRAINED}'" \
     enable_checkpointing=true

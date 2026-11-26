@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import os
 from pathlib import Path
 from typing import Dict, Mapping, Optional, Tuple
@@ -232,13 +233,13 @@ class PreservedDecisionDrivingModel(DecisionInteractionDrivingModel):
         return forward(interaction_outputs)
 
     @torch.no_grad()
-    def _original_front_predictions(self, example: DrivingExample) -> Tuple[Tensor, Tensor, list]:
+    def _original_front_predictions(self, example: DrivingExample, *, use_kv_cache: bool = False) -> Tuple[Tensor, Tensor, list]:
         """前视基准：两个原始 patch，不池化、不加相机身份、不插入交互 token。
 
         agent_simlingo.py 当前的前视相机参数、JPEG/Crop、两 patch 预处理及
         question_dict 模板与历史前视代码一致。复用其输入中的前两个 patch，
         将连续 384 个图像占位符恢复为原始 2*256=512 个，再执行原驾驶解码。
-        这里仅用于闭环基准，不读取任何标签或未来世界预测。
+        这里用于闭环基准和 P0 训练，不读取任何标签或未来世界预测。
         """
         driving_input = example.driving_input
         pixels = driving_input.camera_images
@@ -260,6 +261,22 @@ class PreservedDecisionDrivingModel(DecisionInteractionDrivingModel):
         embedding = self.adaptors.language.embed_tokens
         query = self.adaptors.driving(example, inference=True)["inputs"]
         route, speed_wps, language = [], [], []
+        # 兼容训练服务器上尚未增加 use_kv_cache 的旧版 LLM 接口。
+        # False 时旧版直接沿用原始完整前缀解码；新版仍显式关闭缓存。
+        # True 时必须确认接口支持，避免静默忽略用户的缓存配置。
+        greedy_kwargs = {}
+        if self.predict_language:
+            parameters = inspect.signature(self.language_model.greedy_sample).parameters
+            cache_parameter = parameters.get("use_kv_cache")
+            if cache_parameter is not None and cache_parameter.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY,
+            ):
+                greedy_kwargs["use_kv_cache"] = use_kv_cache
+            elif use_kv_cache:
+                raise RuntimeError(
+                    "p0_baseline_use_kv_cache=True requires an LLM greedy_sample "
+                    "interface supporting use_kv_cache; set it to false or update llm.py."
+                )
         for i in range(b):
             ids = label.phrase_ids[i, label.phrase_valid[i].bool()].long()
             image_pos = torch.where(ids == image_id)[0]
@@ -297,7 +314,7 @@ class PreservedDecisionDrivingModel(DecisionInteractionDrivingModel):
                     prefix, eos_token_id=eos_id, max_new_tokens=100,
                     input_embed_matrix=embedding.weight,
                     logit_matrix=self.adaptors.language.lm_head.weight,
-                    attention_mask=mask, use_kv_cache=False,
+                    attention_mask=mask, **greedy_kwargs,
                 )
                 language.append(self.tokenizer.batch_decode(sampled, skip_special_tokens=True)[0])
             else:
@@ -353,4 +370,387 @@ class PreservedDecisionDrivingModel(DecisionInteractionDrivingModel):
         self.contextual_interaction_tokens = None
         self.speed_wps, self.route, self.language = self._original_front_predictions(example)
         self.initial_speed_wps = self.speed_wps
+        return self.speed_wps, self.route, self.language
+
+
+# P0 residual model: keep the previous class unchanged for old Hydra checkpoints.
+# Import here rather than modifying legacy model/ablation implementations.
+import torch.nn.functional as F
+from simlingo_training.models.decision_future_interaction import compute_future_interaction_losses
+from simlingo_training.models.decision_interaction_reasoning import (
+    compute_counterfactual_attention_suppression_loss,
+    compute_counterfactual_future_world_losses,
+    compute_decision_refinement_losses,
+    compute_participant_spatial_attention_losses,
+)
+from simlingo_training.models.utils import summarise_losses
+from simlingo_training.utils.custom_types import LanguageLabel
+from simlingo_training.utils.internvl2_utils import get_custom_chat_template
+
+
+class ResidualPreservedDecisionDrivingModel(PreservedDecisionDrivingModel):
+    """P0: protected route + residual ego trajectory around the same frozen policy.
+
+    Training uses an answer-free navigation prompt and actual greedy baseline
+    predictions, NOT a teacher-forced driving head. The six-view decision context
+    is also formed from this question in both training and deployment. Q1-Q4
+    teacher forcing remains an auxiliary language/alignment task; it cannot
+    replace the baseline or leak its answers into the refinement input.
+    """
+
+    def _original_front_predictions(self, example: DrivingExample):
+        # Default is the previously validated full-prefix decoder. An optional
+        # cache switch is saved in Hydra and applies equally to train/eval.
+        return super()._original_front_predictions(
+            example, use_kv_cache=bool(getattr(self, 'p0_baseline_use_kv_cache', False)))
+
+    def _canonical_example(self, example):
+        """Construct the ordinary navigation question used by the closed-loop agent.
+
+        Only observed speed, image patches and original target-point coordinates
+        are used. Never read the training answer or the future waypoint labels.
+        The standard experiment uses target_point navigation and no safety flag.
+        """
+        inp = example.driving_input
+        original = inp.prompt_inference
+        if original is None:
+            raise RuntimeError('P0 requires a navigation prompt with target points')
+        batch_size = inp.camera_images.shape[0]
+        tp_id = self.tokenizer.convert_tokens_to_ids('<TARGET_POINT>')
+        if len(original.placeholder_values) != batch_size:
+            raise RuntimeError('P0 placeholder batch size mismatch')
+        speeds = inp.vehicle_speed.detach().float().reshape(batch_size, -1)
+        if speeds.shape[1] != 1 or not torch.isfinite(speeds).all():
+            raise RuntimeError('P0 expects one finite observed speed per sample')
+        conversations = []
+        for speed, placeholders in zip(speeds[:, 0].cpu().tolist(), original.placeholder_values):
+            if tp_id not in placeholders or torch.as_tensor(placeholders[tp_id]).shape != (2, 2):
+                raise RuntimeError('P0 requires two target-point coordinates per sample')
+            prompt = (f'Current speed: {round(float(speed), 1)} m/s. '
+                      'Target waypoint: <TARGET_POINT><TARGET_POINT>. What should the ego do next?')
+            conversations.append([
+                {'role': 'user', 'content': [{'type': 'text', 'text': prompt}, {'type': 'image'}]},
+                {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Waypoints:'}]},
+            ])
+        _, question = get_custom_chat_template(
+            conversations, self.tokenizer, self.language_model.variant,
+            num_image_tokens_total=384,
+        )
+        device = inp.camera_images.device
+        label = LanguageLabel(
+            phrase_ids=question['phrase_ids'].to(device),
+            phrase_valid=question['phrase_valid'].to(device),
+            phrase_mask=question['phrase_mask'].to(device),
+            placeholder_values=original.placeholder_values,
+            language_string=question['language_string'],
+            loss_masking=torch.zeros_like(question['phrase_valid'], dtype=torch.bool, device=device),
+        )
+        return example._replace(driving_input=inp._replace(prompt=label, prompt_inference=label))
+
+    @staticmethod
+    def _is_closed_loop(example):
+        run_ids = getattr(example, 'run_id', None)
+        return (getattr(example, 'driving_label', None) is None
+                and isinstance(run_ids, (list, tuple)) and bool(run_ids)
+                and all(x == 'bench2drive_eval' for x in run_ids))
+
+    def _decision_adaptor(self, example, canonical, teacher_adaptor):
+        # Reuse the already encoded six-view and target-point features. The
+        # existing helper transfers placeholders by token id, not by position.
+        transfer = example._replace(driving_input=example.driving_input._replace(
+            counterfactual_prompt=canonical.driving_input.prompt_inference))
+        return self._build_counterfactual_adaptor_dict(transfer, teacher_adaptor)
+
+    def _decision_context(self, decision):
+        # The semantic tokens form a causal prefix. Run this prefix directly
+        # in BOTH modes so the residual cannot depend on teacher-forced answers,
+        # generated text length, padding or joint driving-query predictions.
+        tokens = decision['interaction_tokens'].to(dtype=self._model_dtype())
+        mask = torch.ones(tokens.shape[:2], dtype=torch.bool, device=tokens.device)
+        return self.language_model.forward_features(
+            embeddings=tokens, attention_mask=mask, position_ids=None, return_dict=True)
+
+    def _teacher_interaction(self, teacher, decision, batch_slice=slice(None), *, intervened=False):
+        """Use the same decision tokens to supervise the original Q1-Q4 text.
+
+        In counterfactual samples copy the already intervened visual features to
+        the teacher prompt, so both branches see the SAME removed actor region.
+        """
+        ids = teacher['language__ids'][batch_slice]
+        valid = teacher['language_inputs_mask'][batch_slice].bool()
+        features = teacher['language_inputs'][batch_slice]
+        answer = teacher.get('language__ids_mask')
+        answer = answer[batch_slice].bool() if isinstance(answer, Tensor) else torch.zeros_like(valid)
+        if intervened:
+            img_id = self.vision_model.image_encoder.img_context_token_id
+            target_mask = ids == img_id
+            source_mask = decision['language_ids'] == img_id
+            if not torch.equal(target_mask.sum(1), source_mask.sum(1)):
+                raise RuntimeError('P0 counterfactual image placeholder mismatch')
+            features = features.clone()
+            features[target_mask] = decision['raw_language_features'][source_mask].to(features.dtype)
+        return dict(decision, raw_language_features=features,
+                    raw_driving_queries=teacher['driving_inputs'][batch_slice],
+                    language_ids=ids, language_valid=valid, answer_mask=answer)
+
+    def _loss_weights(self):
+        weights = super()._loss_weights()
+        # These are frozen baseline metrics, not optimisation objectives. The
+        # final ego loss and CF action losses train the residual; route is never
+        # learned again from the changed multimodal context.
+        weights.update(route_loss=0.0, speed_wps_loss=0.0,
+                       initial_ego_waypoints_aux_loss=0.0,
+                       counterfactual_route_invariance_loss=0.0,
+                       diagnostic_actor_gate=0.0, diagnostic_raw_delta_m=0.0,
+                       diagnostic_applied_delta_m=0.0, diagnostic_max_delta_m=0.0)
+        return weights
+
+    @staticmethod
+    def _trajectory_metric(pred, target):
+        target = target.to(device=pred.device, dtype=torch.float32)
+        if target.shape != pred.shape:
+            raise RuntimeError(f'P0 trajectory shape mismatch: {pred.shape} vs {target.shape}')
+        values = F.smooth_l1_loss(pred.float(), target, reduction='none').sum(-1)
+        return values, torch.ones_like(values, dtype=torch.long)
+
+    def _residual_counterfactual_losses(self, example, teacher_adaptor, decision_adaptor,
+                                      contextual_tokens, language_features, question_mask,
+                                      question_valid, full_prediction, baseline_route,
+                                      world_gt, world_valid, actor_status):
+        # Preserve the original eligibility, masks, consistency and world losses.
+        # The visual intervention acts ONLY on the research branch. In the paired
+        # full/removed comparison the factual frozen baseline is held fixed, so
+        # the estimated effect is entirely attributable to the residual module.
+        b = contextual_tokens.shape[0]
+        zero = contextual_tokens.float().sum(dim=(1, 2)) * 0.0
+        zero = zero + self.interaction_reasoner.counterfactual_parameter_zero().float()
+        zeros = torch.zeros_like(zero)
+        names = (
+            'counterfactual_visual_suppression_loss', 'counterfactual_language_consistency_loss',
+            'counterfactual_action_target_loss', 'counterfactual_action_effect_loss',
+            'counterfactual_route_invariance_loss', 'counterfactual_world_primary_removal_loss',
+            'counterfactual_world_invariance_loss',
+        )
+        empty = {name: (zero, zeros) for name in names}
+        diagnostics = {'counterfactual_selected': torch.zeros(b, dtype=torch.bool, device=zero.device)}
+        if not bool(getattr(self, 'use_counterfactual_intervention_training', False)):
+            return empty, diagnostics
+        label = example.driving_label
+        targets = (label.camera_attention_target, label.camera_attention_valid,
+                   label.counterfactual_waypoints, label.counterfactual_waypoints_valid,
+                   label.counterfactual_causal_score)
+        if not all(isinstance(x, Tensor) for x in targets):
+            raise RuntimeError('Counterfactual training requires spatial and replanned waypoint labels')
+        spatial, spatial_valid, cf_waypoints, cf_valid, causal_score = targets
+        spatial = spatial.to(device=zero.device, dtype=torch.float32)
+        spatial_valid = spatial_valid.to(device=zero.device, dtype=torch.bool)
+        cf_waypoints = cf_waypoints.to(device=zero.device, dtype=torch.float32)
+        cf_valid = cf_valid.to(device=zero.device, dtype=torch.bool)
+        causal_score = causal_score.to(device=zero.device, dtype=torch.float32)
+        eligible = spatial_valid & cf_valid & (actor_status == 1) & world_valid
+        selected = self._select_counterfactual_indices(eligible)
+        if selected.numel() == 0:
+            return empty, diagnostics
+        diagnostics['counterfactual_selected'][selected] = True
+        cf_teacher = self._build_counterfactual_adaptor_dict(example, teacher_adaptor)
+        cf_decision = self._build_pre_language_interaction(
+            decision_adaptor, batch_slice=selected,
+            visual_intervention_target=spatial[selected],
+            visual_intervention_valid=torch.ones(selected.numel(), dtype=torch.bool, device=zero.device),
+        )
+        cf_tokens = self._decision_context(cf_decision)
+        cf_out = self._teacher_interaction(cf_teacher, cf_decision, selected, intervened=True)
+        _, cf_language, _ = self._forward_joint_transformer(cf_out)
+        cf_world = self.future_interaction_decoder(cf_tokens)
+        cf_refined = self.trajectory_refinement(
+            full_prediction['initial_waypoints'][selected], cf_tokens, cf_world['temporal_logits'])
+        full_target = label.waypoints.to(device=zero.device, dtype=torch.float32)[selected]
+        target_removed = cf_waypoints[selected]
+        full_waypoints = full_prediction['final_waypoints'][selected]
+        removed_waypoints = cf_refined['final_waypoints']
+        if not (full_waypoints.shape == removed_waypoints.shape == full_target.shape == target_removed.shape):
+            raise ValueError('Counterfactual and full-scene trajectory shapes differ')
+        confidence = causal_score[selected].clamp(min=0.25, max=2.0)
+
+        def smooth(pred, target):
+            return F.smooth_l1_loss(pred.float(), target.float(), reduction='none').sum(-1).mean(-1)
+
+        out = {}
+        out['counterfactual_action_target_loss'] = (smooth(removed_waypoints, target_removed) * confidence, confidence)
+        out['counterfactual_action_effect_loss'] = (
+            smooth(full_waypoints - removed_waypoints, full_target - target_removed) * confidence, confidence)
+        # Fixed route invariance is exact by construction; keep the old metric
+        # key for monitoring against the expert route, but give it zero weight.
+        route_error = smooth(baseline_route[selected], label.path.to(zero.device)[selected])
+        out['counterfactual_route_invariance_loss'] = (route_error, torch.ones_like(route_error))
+        out.update(compute_counterfactual_attention_suppression_loss(
+            counterfactual_primary_attention=cf_decision['primary_spatial_attention'],
+            intervention_mask=cf_decision['visual_intervention_mask'],
+            valid_mask=torch.ones(selected.numel(), dtype=torch.bool, device=zero.device)))
+        cf_question_mask, cf_question_valid = self._build_question_span_masks(cf_out['language_ids'], cf_out['answer_mask'])
+        consistency_valid = (question_valid[selected] & cf_question_valid).float() * confidence
+        out['counterfactual_language_consistency_loss'] = (
+            self.interaction_reasoner.compute_counterfactual_language_consistency_loss(
+                original_language_features=language_features[selected], counterfactual_language_features=cf_language,
+                original_interaction_tokens=contextual_tokens[selected], counterfactual_interaction_tokens=cf_tokens,
+                original_question_span_mask=question_mask[selected], counterfactual_question_span_mask=cf_question_mask,
+                full_scene_waypoints=full_target, counterfactual_waypoints=target_removed,
+                valid_mask=consistency_valid, minimum_change=float(getattr(self, 'counterfactual_language_min_change', 0.02))))
+        out.update(compute_counterfactual_future_world_losses(
+            counterfactual_logits=cf_world['grid_logits'], full_scene_target=world_gt[selected],
+            valid_mask=world_valid[selected]))
+        for key in names:
+            if key in out:
+                v, n = out[key]
+                empty[key] = (torch.zeros_like(zero).scatter(0, selected, v.float()),
+                              torch.zeros_like(zero).scatter(0, selected, n.float()))
+        return empty, diagnostics
+
+    def forward_loss(self, example: DrivingExample, per_sample: bool = False):
+        if not self._pretrained_audit_passed:
+            raise RuntimeError('P0 requires audited official driving weights')
+        canonical = self._canonical_example(example)
+        # Frozen baseline, including original front-view image tokens and actual
+        # generated language, is identical to the successful baseline evaluator.
+        initial, route, _ = self._original_front_predictions(canonical)
+        teacher_adaptor = self._replace_multimodal_placeholders(example, inference=False)
+        decision_adaptor = self._decision_adaptor(example, canonical, teacher_adaptor)
+        decision = self._build_pre_language_interaction(decision_adaptor)
+        contextual = self._decision_context(decision)
+        teacher = self._teacher_interaction(teacher_adaptor, decision)
+        _, language, driving = self._forward_joint_transformer(teacher)
+        language_input = {'_ids': teacher['language_ids'], '_ids_mask': teacher['answer_mask']}
+        loss_dict = self.adaptors.language.compute_loss(language, None, language_input, example)
+        label = example.driving_label
+        loss_dict.update(route_loss=self._trajectory_metric(route, label.path),
+                         speed_wps_loss=self._trajectory_metric(initial, label.waypoints))
+        world = self.future_interaction_decoder(contextual)
+        world_target, time_target, valid, status = self._world_targets(example, world)
+        refinement = self.trajectory_refinement(initial, contextual, world['temporal_logits'])
+        loss_dict.update(compute_decision_refinement_losses(
+            initial_waypoints=initial, final_waypoints=refinement['final_waypoints'],
+            target_waypoints=label.waypoints, critical_actor_logits=refinement['critical_actor_logits'],
+            critical_actor_status=status,
+            actor_positive_weight=float(getattr(self, 'critical_actor_positive_weight', 18.0))))
+        loss_dict.update(compute_future_interaction_losses(
+            prediction_logits=world['grid_logits'], target_grid=world_target, valid_mask=valid,
+            positive_weights=tuple(float(x) for x in getattr(self, 'future_interaction_positive_weights', (20., 20., 80.))),
+            temporal_logits=world['temporal_logits'], temporal_target=time_target, critical_actor_status=status))
+        question_mask, question_valid = self._build_question_span_masks(teacher['language_ids'], teacher['answer_mask'])
+        loss_dict['language_interaction_alignment_loss'] = self.interaction_reasoner.compute_language_alignment_loss(
+            language_features=language, contextual_interaction_tokens=contextual,
+            question_span_mask=question_mask, valid_mask=question_valid,
+            temperature=float(getattr(self, 'interaction_alignment_temperature', 0.1)))
+        loss_dict['action_interaction_alignment_loss'] = self.interaction_reasoner.compute_action_alignment_loss(
+            driving_features=driving, contextual_interaction_tokens=contextual)
+        if bool(getattr(self, 'use_participant_spatial_attention_supervision', False)):
+            spatial_gt, spatial_valid = label.camera_attention_target, label.camera_attention_valid
+            if spatial_gt is None or spatial_valid is None:
+                raise RuntimeError('Spatial supervision enabled without spatial targets')
+            spatial_valid = spatial_valid.to(contextual.device).bool() & valid & (status == 1)
+            loss_dict.update(compute_participant_spatial_attention_losses(
+                primary_attention=decision['primary_spatial_attention'], target_attention=spatial_gt,
+                valid_mask=spatial_valid))
+        cf_losses, cf_diagnostics = self._residual_counterfactual_losses(
+            example, teacher_adaptor, decision_adaptor, contextual, language, question_mask,
+            question_valid, refinement, route, world_target, valid, status)
+        loss_dict.update(cf_losses)
+        only_losses = {k: v for k, v in loss_dict.items() if k.endswith('loss')}
+        # Log the quantities that distinguish weak actor gating from weak residuals.
+        # As zero-weight metrics they are available in both train and validation.
+        delta = refinement['trajectory_delta'].detach().float().norm(dim=-1).mean(1)
+        displacement = (refinement['final_waypoints'].detach().float() - initial.float()).norm(dim=-1)
+        gate = refinement['interaction_gate'].detach().float()
+        for key, values in {'diagnostic_actor_gate': gate, 'diagnostic_raw_delta_m': delta,
+                            'diagnostic_applied_delta_m': displacement.mean(1),
+                            'diagnostic_max_delta_m': displacement.amax(1)}.items():
+            only_losses[key] = (values, torch.ones_like(values))
+        if per_sample:
+            predictions = {k: v for k, v in loss_dict.items() if not k.endswith('loss') and not k.endswith('log')}
+            predictions.update(route_prediction=route.detach(), route_label=label.path,
+                               speed_wps_label=label.waypoints,
+                               speed_wps_initial_prediction=initial.detach(),
+                               speed_wps_prediction=refinement['final_waypoints'].detach(),
+                               final_ego_waypoints_prediction=refinement['final_waypoints'].detach(),
+                               critical_actor_probability=torch.sigmoid(refinement['critical_actor_logits']).detach(),
+                               critical_actor_status=status.detach(),
+                               primary_spatial_attention=decision['primary_spatial_attention'].detach(),
+                               language_alignment_valid=question_valid.detach(),
+                               interaction_token_norms=contextual.detach().float().norm(dim=-1))
+            predictions.update(cf_diagnostics)
+            self._add_target_point_metadata(pred_labels=predictions, adaptor_dict=teacher_adaptor, example=example)
+            return only_losses, predictions
+        return summarise_losses(only_losses, weights=self._loss_weights()), {}
+
+    @torch.no_grad()
+    def forward(self, example: DrivingExample, return_language: Optional[bool] = None,
+                prompt_ids: Optional[Tensor] = None):
+        del prompt_ids
+        closed = self._is_closed_loop(example)
+        if closed:
+            if not self._pretrained_audit_passed or self.training:
+                raise RuntimeError('P0 closed-loop requires an audited checkpoint in eval mode')
+            mode = os.environ.get('SIMLINGO_PRESERVATION_MODE', 'baseline').strip().lower()
+            if mode not in {'baseline', 'research'}:
+                raise ValueError('SIMLINGO_PRESERVATION_MODE must be baseline or research')
+        else:
+            # Offline validation/visualisation must evaluate the residual model
+            # that is trained, not the old joint driving predictions.
+            mode = 'research'
+        # In closed loop use the original agent question exactly (including any
+        # explicit user instruction). Standard training uses the same navigation
+        # question constructed from observed speed and target-point coordinates.
+        canonical = example if closed else self._canonical_example(example)
+        self.initial_speed_wps, self.route, baseline_language = self._original_front_predictions(canonical)
+        self.speed_wps = self.initial_speed_wps
+        self.language = baseline_language
+        self.future_interaction_logits = None
+        self.future_interaction_temporal_logits = None
+        self.primary_spatial_attention = None
+        self.contextual_interaction_tokens = None
+        if closed and self._reported_driving_mode != mode:
+            print(f'[P0] Closed-loop mode={mode}; route=original SimLingo; '
+                  f'ego={"original SimLingo" if mode == "baseline" else "baseline + learned residual"}', flush=True)
+            self._reported_driving_mode = mode
+        if mode == 'baseline':
+            return self.speed_wps, self.route, self.language
+        adaptor = self._replace_multimodal_placeholders(canonical, inference=True)
+        decision = self._build_pre_language_interaction(adaptor)
+        contextual = self._decision_context(decision)
+        world = self.future_interaction_decoder(contextual)
+        refined = self.trajectory_refinement(self.initial_speed_wps, contextual, world['temporal_logits'])
+        self.speed_wps = refined['final_waypoints']
+        if not torch.isfinite(self.speed_wps).all():
+            raise RuntimeError('Non-finite P0 residual trajectory; refusing to send it to PID')
+        self.future_interaction_logits = world['grid_logits']
+        self.future_interaction_temporal_logits = world['temporal_logits']
+        self.primary_spatial_attention = decision['primary_spatial_attention']
+        self.contextual_interaction_tokens = contextual
+        # Optional research-language generation is diagnostic only; it cannot
+        # affect the baseline or the already computed residual. Keep the original
+        # Q1-Q4 supervision path in forward_loss.
+        if self.predict_language and (return_language is not False):
+            self.language = []
+            # For offline Q1-Q4/visualisation, retain the original question for
+            # the language-only output. The decision prefix is always the
+            # canonical navigation prefix and the driving outputs are fixed.
+            language_adaptor = adaptor
+            if not closed:
+                transfer = example._replace(driving_input=example.driving_input._replace(
+                    counterfactual_prompt=example.driving_input.prompt_inference))
+                language_adaptor = self._build_counterfactual_adaptor_dict(transfer, adaptor)
+            for i in range(self.route.shape[0]):
+                valid = language_adaptor['language_inputs_mask'][i].bool()
+                prompt = language_adaptor['language_inputs'][i, valid].unsqueeze(0)
+                prefix = torch.cat((decision['interaction_tokens'][i:i+1], prompt), dim=1).to(self._model_dtype())
+                mask = torch.ones(prefix.shape[:2], dtype=torch.bool, device=prefix.device)
+                sampled, _ = self.language_model.greedy_sample(
+                    prefix, eos_token_id=self._eos_token_id(), max_new_tokens=100,
+                    input_embed_matrix=self.adaptors.language.embed_tokens.weight,
+                    logit_matrix=self.adaptors.language.lm_head.weight, attention_mask=mask)
+                self.language.append(self.tokenizer.batch_decode(sampled, skip_special_tokens=True)[0])
+        # Existing offline predict_step uses NumPy for route interpolation;
+        # convert the presentation outputs only (NumPy cannot handle BF16).
+        if not closed:
+            return self.speed_wps.float(), self.route.float(), self.language
         return self.speed_wps, self.route, self.language
